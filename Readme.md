@@ -36,5 +36,12 @@ v1.0.0
 
 ## ライセンス
 
+このプラグインは、以下のライブラリを使用しています。
+
+Harmony (Lib.Harmony)
+
+- License: MIT License
+- https://github.com/pardeike/Harmony
+
 本プロジェクトは、MIT License のもと公開しています。  
 [MIT License](./LICENSE)
