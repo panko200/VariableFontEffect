@@ -34,19 +34,12 @@ public static class VariableFontService
     }
 
     private sealed record CachedFileEntry(DateTime LastWriteUtc, VariableFontInfo? Info);
-    private sealed record CachedCollectionEntry(DateTime LastWriteUtc, IDWriteFontCollection2 Collection);
 
     private static readonly object SyncLock = new();
     private static List<VariableFontInfo>? _systemVariableFonts;
     private static Dictionary<string, VariableFontInfo>? _systemAliasLookup;
 
     private static readonly Dictionary<string, CachedFileEntry> _fileInfoCache = new(StringComparer.OrdinalIgnoreCase);
-
-    // キャッシュされた IDWriteFontCollection2 の寿命中、生成元 Factory6 を保持する
-    private static IDWriteFactory6? _collectionFactory;
-    private static IDWriteFontCollection2? _systemTypographicCollection;
-    private static IDWriteFontCollection2? _systemWssCollection;
-    private static readonly Dictionary<string, CachedCollectionEntry> _collectionCache = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// Windows にインストールされている全バリアブルフォントの一覧を取得します。
@@ -156,10 +149,10 @@ public static class VariableFontService
     }
 
     /// <summary>
-    /// 指定されたフォントファイルから <see cref="IDWriteFontCollection2"/> を取得（またはキャッシュ生成）します。
-    /// 返されたインスタンスはキャッシュ管理されるため呼び出し側で Dispose しないでください。
+    /// 指定されたフォントファイルから <see cref="IDWriteFontCollection2"/> を生成します。
+    /// 返されたインスタンスは呼び出し側で必ず Dispose してください。
     /// </summary>
-    public static IDWriteFontCollection2? GetOrCreateCustomFontCollection(string? filePath)
+    public static IDWriteFontCollection2? CreateCustomFontCollection(IDWriteFactory6 factory6, string? filePath)
     {
         if (string.IsNullOrWhiteSpace(filePath))
             return null;
@@ -176,89 +169,18 @@ public static class VariableFontService
             return null;
         }
 
-        DateTime lastWriteUtc = File.GetLastWriteTimeUtc(fullPath);
-
-        lock (SyncLock)
+        try
         {
-            if (_collectionCache.TryGetValue(fullPath, out CachedCollectionEntry? cached) &&
-                cached.LastWriteUtc == lastWriteUtc)
-            {
-                return cached.Collection;
-            }
-
-            try
-            {
-                _collectionFactory ??= DWrite.DWriteCreateFactory<IDWriteFactory6>();
-                using IDWriteFontSetBuilder2 builder = _collectionFactory.CreateFontSetBuilder();
-                builder.AddFontFile(fullPath);
-                using IDWriteFontSet fontSet = builder.CreateFontSet();
-                IDWriteFontCollection2 collection = _collectionFactory.CreateFontCollectionFromFontSet(
-                    fontSet,
-                    FontFamilyModel.Typographic);
-
-                if (_collectionCache.TryGetValue(fullPath, out CachedCollectionEntry? oldEntry))
-                {
-                    oldEntry.Collection.Dispose();
-                }
-                _collectionCache[fullPath] = new CachedCollectionEntry(lastWriteUtc, collection);
-                return collection;
-            }
-            catch
-            {
-                return null;
-            }
+            using IDWriteFontSetBuilder2 builder = factory6.CreateFontSetBuilder();
+            builder.AddFontFile(fullPath);
+            using IDWriteFontSet fontSet = builder.CreateFontSet();
+            return factory6.CreateFontCollectionFromFontSet(
+                fontSet,
+                FontFamilyModel.Typographic);
         }
-    }
-
-    /// <summary>
-    /// Typographic モデル（バリアブルフォントのファミリー名解決用）でシステムフォントコレクションを取得します。
-    /// 返されたインスタンスはキャッシュ管理されるため呼び出し側で Dispose しないでください。
-    /// </summary>
-    public static IDWriteFontCollection2? GetSystemTypographicFontCollection()
-    {
-        lock (SyncLock)
+        catch
         {
-            if (_systemTypographicCollection != null)
-                return _systemTypographicCollection;
-
-            try
-            {
-                _collectionFactory ??= DWrite.DWriteCreateFactory<IDWriteFactory6>();
-                _systemTypographicCollection = _collectionFactory.GetSystemFontCollection(
-                    (RawBool)false,
-                    FontFamilyModel.Typographic);
-                return _systemTypographicCollection;
-            }
-            catch
-            {
-                return null;
-            }
-        }
-    }
-
-    /// <summary>
-    /// Weight-Stretch-Style (WSS) モデルでシステムフォントコレクションを取得します。
-    /// 返されたインスタンスはキャッシュ管理されるため呼び出し側で Dispose しないでください。
-    /// </summary>
-    public static IDWriteFontCollection? GetSystemWssFontCollection()
-    {
-        lock (SyncLock)
-        {
-            if (_systemWssCollection != null)
-                return _systemWssCollection;
-
-            try
-            {
-                _collectionFactory ??= DWrite.DWriteCreateFactory<IDWriteFactory6>();
-                _systemWssCollection = _collectionFactory.GetSystemFontCollection(
-                    (RawBool)false,
-                    FontFamilyModel.WeightStretchStyle);
-                return _systemWssCollection;
-            }
-            catch
-            {
-                return null;
-            }
+            return null;
         }
     }
 

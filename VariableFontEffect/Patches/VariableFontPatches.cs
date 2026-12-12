@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Drawing;
+using System.IO;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
@@ -652,6 +653,7 @@ internal static class VariableFontPatches
         ApplyPostLayoutAndPosition(
             sourceInstance,
             state,
+            factoryField,
             formatField,
             layoutField,
             layoutPosField,
@@ -673,39 +675,47 @@ internal static class VariableFontPatches
         if (formatField == null || factoryField?.GetValue(sourceInstance) is not IDWriteFactory factory)
             return;
 
-        try
-        {
-            IDWriteTextFormat newFormat = state.CreateTextFormat(factory);
-            if (newFormat == null)
-                return;
-
-            var disposer = disposerField?.GetValue(sourceInstance) as DisposeCollector;
-
-            if (formatField.GetValue(sourceInstance) is IDWriteTextFormat oldFormat &&
-                !ReferenceEquals(oldFormat, newFormat))
+            IDWriteTextFormat? newFormat = null;
+            bool collected = false;
+            try
             {
-                IDWriteTextFormat? disposeTarget = oldFormat;
+                newFormat = state.CreateTextFormat(factory);
+                if (newFormat == null)
+                    return;
+
+                var disposer = disposerField?.GetValue(sourceInstance) as DisposeCollector;
+
+                if (formatField.GetValue(sourceInstance) is IDWriteTextFormat oldFormat &&
+                    !ReferenceEquals(oldFormat, newFormat))
+                {
+                    IDWriteTextFormat? disposeTarget = oldFormat;
+                    if (disposer != null)
+                        disposer.RemoveAndDispose(ref disposeTarget);
+                    else
+                        disposeTarget.Dispose();
+                }
+
+                formatField.SetValue(sourceInstance, newFormat);
                 if (disposer != null)
-                    disposer.RemoveAndDispose(ref disposeTarget);
-                else
-                    disposeTarget.Dispose();
+                {
+                    disposer.Collect((IDisposable)newFormat);
+                    collected = true;
+                }
+
+                if (_rendererTextFormatProp != null)
+                {
+                    if (fgRendererField?.GetValue(sourceInstance) is object fgRenderer)
+                        _rendererTextFormatProp.SetValue(fgRenderer, newFormat);
+                    if (bgRendererField?.GetValue(sourceInstance) is object bgRenderer)
+                        _rendererTextFormatProp.SetValue(bgRenderer, newFormat);
+                }
             }
-
-            formatField.SetValue(sourceInstance, newFormat);
-            disposer?.Collect((IDisposable)newFormat);
-
-            if (_rendererTextFormatProp != null)
+            catch (Exception ex)
             {
-                if (fgRendererField?.GetValue(sourceInstance) is object fgRenderer)
-                    _rendererTextFormatProp.SetValue(fgRenderer, newFormat);
-                if (bgRendererField?.GetValue(sourceInstance) is object bgRenderer)
-                    _rendererTextFormatProp.SetValue(bgRenderer, newFormat);
+                if (newFormat != null && !collected)
+                    newFormat.Dispose();
+                LogOnce(ref _loggedReplaceFormatError, "[VariableFontEffect][VariableFont] ReplaceSourceTextFormat error", ex);
             }
-        }
-        catch (Exception ex)
-        {
-            LogOnce(ref _loggedReplaceFormatError, "[VariableFontEffect][VariableFont] ReplaceSourceTextFormat error", ex);
-        }
     }
 
     private static void OnAfterPrepareRubyDrawTasks(object? tasksObj, object sourceInstance)
@@ -722,13 +732,21 @@ internal static class VariableFontPatches
 
         try
         {
+            Type sourceType = sourceInstance.GetType();
+            FieldInfo? factoryField = sourceType == _textSourceType
+                ? _textFactoryField
+                : sourceType == _jimakuSourceType
+                    ? _jimakuFactoryField
+                    : null;
+            var factory = factoryField?.GetValue(sourceInstance) as IDWriteFactory;
+
             foreach (object? task in tasks)
             {
                 if (task == null)
                     continue;
                 if (_rubyLayoutProp.GetValue(task) is IDWriteTextLayout rubyLayout)
                 {
-                    state.ApplyToRubyLayout(rubyLayout);
+                    state.ApplyToRubyLayout(factory, rubyLayout);
                 }
             }
         }
@@ -956,13 +974,8 @@ internal static class VariableFontPatches
         if (fontInfo == null || !fontInfo.HasVariableAxes)
             return null;
 
-        IDWriteFontCollection? customCollection = null;
-        if (!string.IsNullOrWhiteSpace(fontInfo.CustomFontFilePath))
-        {
-            customCollection = VariableFontService.GetOrCreateCustomFontCollection(fontInfo.CustomFontFilePath);
-            if (customCollection == null)
-                return null;
-        }
+        if (!string.IsNullOrWhiteSpace(fontInfo.CustomFontFilePath) && !File.Exists(fontInfo.CustomFontFilePath))
+            return null;
 
         var entryByTag = new Dictionary<string, VariableFontAxisEntry>(StringComparer.Ordinal);
         foreach (VariableFontAxisEntry entry in effect.Axes)
@@ -993,7 +1006,6 @@ internal static class VariableFontPatches
         return new VariableFontFontSpec(
             fontInfo.TypographicFamilyName,
             fontInfo.CustomFontFilePath,
-            customCollection,
             axisValues,
             hasOpsz,
             isBold,
@@ -1035,6 +1047,7 @@ internal static class VariableFontPatches
     private static PointF? ApplyPostLayoutAndPosition(
         object sourceInstance,
         VariableFontEvalState state,
+        FieldInfo? factoryField,
         FieldInfo? formatField,
         FieldInfo? layoutField,
         FieldInfo? layoutPosField,
@@ -1051,12 +1064,14 @@ internal static class VariableFontPatches
             if (layoutDesc == null)
                 return null;
 
+            var factory = factoryField?.GetValue(sourceInstance) as IDWriteFactory;
             string cleanText = _tldTextProp?.GetValue(layoutDesc) as string ?? string.Empty;
             string fixedText = _tldFixedTextProp?.GetValue(layoutDesc) as string ?? string.Empty;
             double lineHeight = _tldLineHeightProp?.GetValue(layoutDesc) is double lh ? lh : 100.0;
             IReadOnlyList<TextDecoration>? decorations = decorationsField?.GetValue(sourceInstance) as IReadOnlyList<TextDecoration>;
 
             PointF? updatedPos = state.ApplyToTextLayout(
+                factory,
                 textLayout,
                 textFormat,
                 cleanText,

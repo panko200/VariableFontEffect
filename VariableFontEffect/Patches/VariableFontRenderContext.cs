@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Globalization;
 using System.Linq;
+using SharpGen.Runtime;
 using VariableFontEffect.DirectWrite;
 using Vortice.DirectWrite;
 using YukkuriMovieMaker.Commons;
@@ -43,7 +44,6 @@ internal sealed class VariableFontFontSpec : IEquatable<VariableFontFontSpec>
 {
     public string TypographicFamilyName { get; }
     public string? CustomFontFilePath { get; }
-    public IDWriteFontCollection? CustomCollection { get; }
     public FontAxisValue[] EffectiveAxes { get; }
     public bool HasOpszAxis { get; }
     public bool IsBold { get; }
@@ -54,7 +54,6 @@ internal sealed class VariableFontFontSpec : IEquatable<VariableFontFontSpec>
     public VariableFontFontSpec(
         string typographicFamilyName,
         string? customFontFilePath,
-        IDWriteFontCollection? customCollection,
         FontAxisValue[] axisValues,
         bool hasOpszAxis,
         bool isBold,
@@ -64,7 +63,6 @@ internal sealed class VariableFontFontSpec : IEquatable<VariableFontFontSpec>
     {
         TypographicFamilyName = typographicFamilyName;
         CustomFontFilePath = customFontFilePath;
-        CustomCollection = customCollection;
         HasOpszAxis = hasOpszAxis;
         IsBold = isBold;
         IsItalic = isItalic;
@@ -216,21 +214,33 @@ internal sealed class VariableFontEvalState : IEquatable<VariableFontEvalState>
             throw new InvalidOperationException("BaseSpec is required to create IDWriteTextFormat3.");
 
         using IDWriteFactory6 factory6 = factory.QueryInterface<IDWriteFactory6>();
+        using IDWriteFontCollection2? customCollection = !string.IsNullOrWhiteSpace(BaseSpec.CustomFontFilePath)
+            ? VariableFontService.CreateCustomFontCollection(factory6, BaseSpec.CustomFontFilePath)
+            : null;
+
         IDWriteTextFormat3 textFormat = factory6.CreateTextFormat(
             BaseSpec.TypographicFamilyName,
-            BaseSpec.CustomCollection,
+            customCollection,
             BaseSpec.EffectiveAxes,
             BaseSpec.EffectiveAxes.Length,
             (float)Math.Max(1.0, FontSize),
             CultureInfo.CurrentUICulture.Name);
-
-        textFormat.AutomaticFontAxes = BaseSpec.HasOpszAxis ? AutomaticFontAxes.None : AutomaticFontAxes.OpticalSize;
-        textFormat.WordWrapping = WordWrapping.NoWrap;
-        ApplyAlignmentAndDirection(textFormat, BasePoint);
-        return textFormat;
+        try
+        {
+            textFormat.AutomaticFontAxes = BaseSpec.HasOpszAxis ? AutomaticFontAxes.None : AutomaticFontAxes.OpticalSize;
+            textFormat.WordWrapping = WordWrapping.NoWrap;
+            ApplyAlignmentAndDirection(textFormat, BasePoint);
+            return textFormat;
+        }
+        catch
+        {
+            textFormat.Dispose();
+            throw;
+        }
     }
 
     public PointF? ApplyToTextLayout(
+        IDWriteFactory? factory,
         IDWriteTextLayout textLayout,
         IDWriteTextFormat textFormat,
         string cleanText,
@@ -241,8 +251,43 @@ internal sealed class VariableFontEvalState : IEquatable<VariableFontEvalState>
         if (string.IsNullOrEmpty(fixedText))
             return null;
 
-        using (IDWriteTextLayout4 layout4 = textLayout.QueryInterface<IDWriteTextLayout4>())
+        using IDWriteFactory6 factory6 = factory != null
+            ? factory.QueryInterface<IDWriteFactory6>()
+            : DWrite.DWriteCreateFactory<IDWriteFactory6>();
+
+        IDWriteFontCollection2? systemTypoCollection = null;
+        var customCollections = new Dictionary<string, IDWriteFontCollection2>(StringComparer.OrdinalIgnoreCase);
+
+        IDWriteFontCollection? ResolveCollection(string? customFilePath)
         {
+            if (!string.IsNullOrWhiteSpace(customFilePath))
+            {
+                if (!customCollections.TryGetValue(customFilePath, out IDWriteFontCollection2? cached))
+                {
+                    cached = VariableFontService.CreateCustomFontCollection(factory6, customFilePath);
+                    if (cached == null)
+                        return null;
+                    customCollections[customFilePath] = cached;
+                }
+                return cached;
+            }
+
+            try
+            {
+                return systemTypoCollection ??= factory6.GetSystemFontCollection(
+                    (RawBool)false,
+                    FontFamilyModel.Typographic);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        try
+        {
+            using IDWriteTextLayout4 layout4 = textLayout.QueryInterface<IDWriteTextLayout4>();
+
             // 1. 単体（全体適用）のバリアブルフォント適用
             if (BaseSpec != null)
             {
@@ -252,7 +297,7 @@ internal sealed class VariableFontEvalState : IEquatable<VariableFontEvalState>
                 textLayout.SetFontStyle(BaseSpec.IsItalic ? DWriteFontStyle.Italic : DWriteFontStyle.Normal, fullRange);
                 textLayout.SetFontStretch(DWriteFontStretch.Normal, fullRange);
 
-                IDWriteFontCollection? baseCollection = BaseSpec.CustomCollection ?? VariableFontService.GetSystemTypographicFontCollection();
+                IDWriteFontCollection? baseCollection = ResolveCollection(BaseSpec.CustomFontFilePath);
                 if (baseCollection != null)
                     textLayout.SetFontCollection(baseCollection, fullRange);
 
@@ -262,15 +307,13 @@ internal sealed class VariableFontEvalState : IEquatable<VariableFontEvalState>
                 // 部分装飾で別フォントが指定されていて「上書き」OFFの場合は装飾側のフォントを復元
                 if (!BaseSpec.OverrideDecorationsFont && decorations != null && decorations.Count > 0)
                 {
-                    RestoreOtherFontDecorations(textLayout, BaseSpec, cleanText, decorations);
+                    RestoreOtherFontDecorations(factory6, textLayout, BaseSpec, cleanText, decorations);
                 }
             }
 
             // 2. 簡易カーニング連携ルール（対象文字ごとの範囲適用）
             if (KerningRules.Count > 0)
             {
-                IDWriteFontCollection2? systemTypoCollection = VariableFontService.GetSystemTypographicFontCollection();
-
                 foreach (KerningVariableRule rule in KerningRules)
                 {
                     List<TextRange> matchedRanges = SimpleKerningMatcher.ComputeMatchedRanges(cleanText, fixedText, rule.FilterChain);
@@ -278,7 +321,7 @@ internal sealed class VariableFontEvalState : IEquatable<VariableFontEvalState>
                         continue;
 
                     VariableFontFontSpec spec = rule.FontSpec;
-                    IDWriteFontCollection? targetCollection = spec.CustomCollection ?? systemTypoCollection;
+                    IDWriteFontCollection? targetCollection = ResolveCollection(spec.CustomFontFilePath);
 
                     foreach (TextRange range in matchedRanges)
                     {
@@ -293,19 +336,42 @@ internal sealed class VariableFontEvalState : IEquatable<VariableFontEvalState>
 
             layout4.AutomaticFontAxes = AnyHasOpszAxis ? AutomaticFontAxes.None : AutomaticFontAxes.OpticalSize;
         }
+        finally
+        {
+            systemTypoCollection?.Dispose();
+            foreach (IDWriteFontCollection2 c in customCollections.Values)
+                c.Dispose();
+        }
 
         return RecalculateLayoutPosition(textLayout, textFormat, lineHeight);
     }
 
-    public void ApplyToRubyLayout(IDWriteTextLayout rubyLayout)
+    public void ApplyToRubyLayout(IDWriteFactory? factory, IDWriteTextLayout rubyLayout)
     {
         if (BaseSpec == null)
             return;
 
+        using IDWriteFactory6 factory6 = factory != null
+            ? factory.QueryInterface<IDWriteFactory6>()
+            : DWrite.DWriteCreateFactory<IDWriteFactory6>();
+
+        IDWriteFontCollection2? baseCollection = null;
+        try
+        {
+            baseCollection = !string.IsNullOrWhiteSpace(BaseSpec.CustomFontFilePath)
+                ? VariableFontService.CreateCustomFontCollection(factory6, BaseSpec.CustomFontFilePath)
+                : factory6.GetSystemFontCollection((RawBool)false, FontFamilyModel.Typographic);
+        }
+        catch
+        {
+            baseCollection?.Dispose();
+            baseCollection = null;
+        }
+
+        using IDWriteFontCollection2? baseCollectionScope = baseCollection;
         var range = new TextRange(0, 65535);
-        IDWriteFontCollection? baseCollection = BaseSpec.CustomCollection ?? VariableFontService.GetSystemTypographicFontCollection();
-        if (baseCollection != null)
-            rubyLayout.SetFontCollection(baseCollection, range);
+        if (baseCollectionScope != null)
+            rubyLayout.SetFontCollection(baseCollectionScope, range);
 
         rubyLayout.SetFontFamilyName(BaseSpec.TypographicFamilyName, range);
 
@@ -315,6 +381,7 @@ internal sealed class VariableFontEvalState : IEquatable<VariableFontEvalState>
     }
 
     private void RestoreOtherFontDecorations(
+        IDWriteFactory6 factory6,
         IDWriteTextLayout textLayout,
         VariableFontFontSpec baseSpec,
         string cleanText,
@@ -322,40 +389,58 @@ internal sealed class VariableFontEvalState : IEquatable<VariableFontEvalState>
     {
         List<int> lineBreaks = CollectLineBreakPositions(cleanText);
         YukkuriMovieMaker.Settings.Font defaultFont = FindYmmFont(BaseItemFontName) ?? new YukkuriMovieMaker.Settings.Font();
+        IDWriteFontCollection2? wssCollection = null;
 
-        foreach (TextDecoration decoration in decorations)
+        try
         {
-            if ((object)decoration == null || decoration.IsLineBreak)
-                continue;
+            foreach (TextDecoration decoration in decorations)
+            {
+                if ((object)decoration == null || decoration.IsLineBreak)
+                    continue;
 
-            if (string.IsNullOrWhiteSpace(decoration.Font) ||
-                string.Equals(decoration.Font, BaseItemFontName, StringComparison.Ordinal))
-                continue;
+                if (string.IsNullOrWhiteSpace(decoration.Font) ||
+                    string.Equals(decoration.Font, BaseItemFontName, StringComparison.Ordinal))
+                    continue;
 
-            int beforeCount = lineBreaks.Count(p => p < decoration.Start);
-            int insideCount = lineBreaks.Count(p => p >= decoration.Start && p < decoration.Start + decoration.Length);
-            var range = new TextRange(decoration.Start + beforeCount, decoration.Length + insideCount);
-            if (range.Length <= 0)
-                continue;
+                int beforeCount = lineBreaks.Count(p => p < decoration.Start);
+                int insideCount = lineBreaks.Count(p => p >= decoration.Start && p < decoration.Start + decoration.Length);
+                var range = new TextRange(decoration.Start + beforeCount, decoration.Length + insideCount);
+                if (range.Length <= 0)
+                    continue;
 
-            YukkuriMovieMaker.Settings.Font decFont = FindYmmFont(decoration.Font) ?? defaultFont;
+                YukkuriMovieMaker.Settings.Font decFont = FindYmmFont(decoration.Font) ?? defaultFont;
 
-            IDWriteFontCollection? wssCollection = VariableFontService.GetSystemWssFontCollection();
-            if (wssCollection != null)
-                textLayout.SetFontCollection(wssCollection, range);
+                if (wssCollection == null)
+                {
+                    try
+                    {
+                        wssCollection = factory6.GetSystemFontCollection((RawBool)false, FontFamilyModel.WeightStretchStyle);
+                    }
+                    catch
+                    {
+                    }
+                }
 
-            textLayout.SetFontWeight(
-                (!decoration.IsBold && !baseSpec.IsBold) || decFont.CanonicalFontWeight >= YmmFontWeight.Bold
-                    ? (DWriteFontWeight)decFont.CanonicalFontWeight
-                    : DWriteFontWeight.Bold,
-                range);
-            textLayout.SetFontStyle(
-                decoration.IsItalic || baseSpec.IsItalic
-                    ? DWriteFontStyle.Italic
-                    : (DWriteFontStyle)decFont.CanonicalFontStyle,
-                range);
-            textLayout.SetFontStretch((DWriteFontStretch)decFont.CanonicalFontStretch, range);
-            textLayout.SetFontFamilyName(decFont.CanonicalFontName, range);
+                if (wssCollection != null)
+                    textLayout.SetFontCollection(wssCollection, range);
+
+                textLayout.SetFontWeight(
+                    (!decoration.IsBold && !baseSpec.IsBold) || decFont.CanonicalFontWeight >= YmmFontWeight.Bold
+                        ? (DWriteFontWeight)decFont.CanonicalFontWeight
+                        : DWriteFontWeight.Bold,
+                    range);
+                textLayout.SetFontStyle(
+                    decoration.IsItalic || baseSpec.IsItalic
+                        ? DWriteFontStyle.Italic
+                        : (DWriteFontStyle)decFont.CanonicalFontStyle,
+                    range);
+                textLayout.SetFontStretch((DWriteFontStretch)decFont.CanonicalFontStretch, range);
+                textLayout.SetFontFamilyName(decFont.CanonicalFontName, range);
+            }
+        }
+        finally
+        {
+            wssCollection?.Dispose();
         }
     }
 
